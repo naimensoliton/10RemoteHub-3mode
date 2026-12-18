@@ -1,0 +1,81 @@
+name: build-windows
+
+# Online build of the patched 10RemoteHub 1.1.3 (3ModeRemote `C753:527D` SBC voice).
+# Trigger manually from the Actions tab (or on push to three-mode-sbc).
+on:
+  workflow_dispatch:
+  push:
+    branches: [three-mode-sbc]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: v1/apps/desktop/pnpm-lock.yaml
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            v1 -> target
+            v1/apps/desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: v1/apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check + compile all Rust targets (catches every match arm)
+        working-directory: v1
+        run: cargo test --workspace --no-run
+
+      - name: Unit tests (SBC codec + core protocols + BLE collector)
+        working-directory: v1
+        run: |
+          cargo test -p remotehub-codec-sbc
+          cargo test -p remotehub-core
+          cargo test -p remotehub-ble-hci-direct
+
+      - name: Build 10RemoteHub.exe (Tauri, no installer)
+        working-directory: v1/apps/desktop
+        run: pnpm tauri build --no-bundle
+
+      - name: Upload 10RemoteHub.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: 10RemoteHub-three-mode-sbc-win-x64
+          path: v1/apps/desktop/src-tauri/target/release/10RemoteHub.exe
+          if-no-files-found: error
+
+      - name: Build NSIS installer (best effort)
+        continue-on-error: true
+        working-directory: v1/apps/desktop
+        run: pnpm tauri build --bundles nsis
+
+      - name: Upload NSIS installer
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: 10RemoteHub-three-mode-sbc-installer
+          path: v1/apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: ignore

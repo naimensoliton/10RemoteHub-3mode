@@ -7,6 +7,7 @@ use crate::hid_reports::{HidError, HidReports};
 use remotehub_codec_adpcm::{ImaAdpcmState, decode_frame as decode_ima_adpcm_frame, upsample_8k_to_16k};
 use remotehub_codec_g7221::Decoder as G7221Decoder;
 use remotehub_codec_msbc::{Decoder as MsbcDecoder, MSBC_FRAME_LEN};
+use remotehub_codec_sbc::SbcDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -130,6 +131,9 @@ pub enum VoiceProtocolId {
     /// mSBC over HID: control report 5, audio frames rotating over reports 6/7/8 (`2717:32B8`).
     #[serde(rename = "hid_msbc")]
     HidMsbc,
+    /// 3ModeRemote (`C753:527D`) BLE vendor voice: START / 144-byte SBC packs / AUDIOEND.
+    #[serde(rename = "three_mode_sbc")]
+    ThreeModeSbc,
     /// Standard USB Audio Class (UAC) microphone exposed natively by a 2.4G receiver (e.g.
     /// `1915:1025`). Needs no private codec or virtual microphone: switches default input to the
     /// remote's own USB mic while speaking and restores the user's original microphone afterwards.
@@ -144,6 +148,7 @@ impl VoiceProtocolId {
             Self::Fiber0d => "fiber0d",
             Self::AtvVoice => "atv_voice",
             Self::HidMsbc => "hid_msbc",
+            Self::ThreeModeSbc => "three_mode_sbc",
             Self::UsbAudioMic => "usb_audio_mic",
         }
     }
@@ -154,6 +159,7 @@ impl VoiceProtocolId {
             "fiber0d" => Some(Self::Fiber0d),
             "atv_voice" => Some(Self::AtvVoice),
             "hid_msbc" => Some(Self::HidMsbc),
+            "three_mode_sbc" => Some(Self::ThreeModeSbc),
             "usb_audio_mic" => Some(Self::UsbAudioMic),
             _ => None,
         }
@@ -2048,6 +2054,7 @@ mod round1_voice_toggle_tests {
                 report_map: map.to_vec(),
                 atv_voice_service: false,
                 notifying_non_input_reports: BTreeSet::new(),
+                three_mode_voice_service: false,
             }),
             Some(VoiceProtocolId::Fiber0d)
         );
@@ -2433,6 +2440,8 @@ pub struct BleVoiceFingerprint {
     pub atv_voice_service: bool,
     /// HID report ids that can notify although their Report Reference is not "input".
     pub notifying_non_input_reports: BTreeSet<u8>,
+    /// 3ModeRemote vendor service `c1764e61…` with notify char `…7903` and a CCCD.
+    pub three_mode_voice_service: bool,
 }
 
 /// Pick the built-in voice protocol for a BLE remote. Checks run from most to least specific and
@@ -2446,10 +2455,238 @@ pub fn select_ble_voice_protocol(fp: &BleVoiceFingerprint) -> Option<VoiceProtoc
         Some(VoiceProtocolId::AtvVoice)
     } else if HidMsbcSession::matches(&fp.notifying_non_input_reports) {
         Some(VoiceProtocolId::HidMsbc)
+    } else if fp.three_mode_voice_service {
+        Some(VoiceProtocolId::ThreeModeSbc)
     } else {
         None
     }
 }
+
+// ---------------------------------------------------------------------------
+// 3ModeRemote (`C753:527D`) BLE vendor voice: SBC over GATT notifications
+// ---------------------------------------------------------------------------
+
+/// Vendor GATT service `c1764e61-a0bc-4e0c-0dcf-23b4338b7901`，BLE 128-bit UUID 小端字节序。
+pub const THREE_MODE_SERVICE_UUID: [u8; 16] = [
+    0x01, 0x79, 0x8b, 0x33, 0xb4, 0x23, 0xcf, 0x0d, 0x0c, 0x4e, 0xbc, 0xa0, 0x61, 0x4e, 0x76, 0xc1,
+];
+/// 语音 notify 特征 `c1764e61-a0bc-4e0c-0dcf-23b4338b7903`（handle 0x0059），同样为小端字节序。
+pub const THREE_MODE_VOICE_UUID: [u8; 16] = [
+    0x03, 0x79, 0x8b, 0x33, 0xb4, 0x23, 0xcf, 0x0d, 0x0c, 0x4e, 0xbc, 0xa0, 0x61, 0x4e, 0x76, 0xc1,
+];
+/// 按下语音键：5 字节 ASCII。
+pub const THREE_MODE_START: &[u8] = b"START";
+/// 松开语音键：8 字节 ASCII。
+pub const THREE_MODE_AUDIO_END: &[u8] = b"AUDIOEND";
+/// 音频通知：4B 序号(BE) + 4B 毫秒时钟(BE) + 2 × 68B SBC 帧 = 256 样本 = 16 ms。
+pub const THREE_MODE_PACKET_LEN: usize = 144;
+/// 单帧 SBC：68 字节 = 8 ms = 128 样本。
+pub const THREE_MODE_FRAME_LEN: usize = 68;
+/// 会话中超过这么久没有任何通知就视作松手（AUDIOEND 丢失兜底），结束本段。
+pub const THREE_MODE_IDLE_TIMEOUT_MS: u64 = 400;
+
+/// 3ModeRemote 的语音状态机：
+/// - `START`  → `voice: Some(true)`（同时重置 SBC 滤波器状态）
+/// - 144B 包  → 拆 2 个 SBC 帧，解码成 16-bit LE PCM 放进 `pcm_16k`（每包 512 字节）
+/// - `AUDIOEND` → `voice: Some(false)`
+///
+/// 与其它协议不同，这只遥控器自己决定何时开/停流：主机不需要向它写任何命令，
+/// 只需要写 CCCD `01 00` 把 `…7903` 的 notify 打开。因此 `toggle_mode` 对它无效
+///（按住说话：松手即 AUDIOEND，软件无法维持流）。
+pub struct ThreeModeVoiceSession {
+    use_remote_mic: bool,
+    decoder: Option<SbcDecoder>,
+    pub active: bool,
+    last_seq: Option<u32>,
+    last_packet_ms: u64,
+}
+
+impl ThreeModeVoiceSession {
+    pub fn new(use_remote_mic: bool) -> Self {
+        Self {
+            use_remote_mic,
+            decoder: use_remote_mic.then(SbcDecoder::new),
+            active: false,
+            last_seq: None,
+            last_packet_ms: 0,
+        }
+    }
+
+    /// Hold-to-talk only：等同于 no-op，保留接口以匹配 collector 的调用形状。
+    pub fn set_toggle_mode(&mut self, _toggle: bool) {}
+
+    pub fn set_use_remote_mic(&mut self, enabled: bool) -> ReportEvents {
+        if enabled == self.use_remote_mic {
+            return ReportEvents::default();
+        }
+        self.use_remote_mic = enabled;
+        if enabled {
+            self.decoder = Some(SbcDecoder::new());
+            ReportEvents::default()
+        } else {
+            let was_active = self.active;
+            self.decoder = None;
+            self.active = false;
+            self.last_seq = None;
+            ReportEvents {
+                voice: was_active.then_some(false),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// 喂入一条来自 `…7903` 的 notify。
+    pub fn feed(&mut self, payload: &[u8], now_ms: u64) -> ReportEvents {
+        if payload == THREE_MODE_START {
+            let restarted = self.active;
+            self.active = true;
+            self.last_seq = None;
+            self.last_packet_ms = now_ms;
+            if let Some(d) = self.decoder.as_mut() {
+                d.reset();
+            }
+            return ReportEvents {
+                voice: Some(true),
+                voice_restarted: restarted,
+                ..Default::default()
+            };
+        }
+        if payload == THREE_MODE_AUDIO_END {
+            if !self.active {
+                return ReportEvents::default();
+            }
+            self.active = false;
+            self.last_seq = None;
+            return ReportEvents {
+                voice: Some(false),
+                ..Default::default()
+            };
+        }
+        if !self.active || payload.len() != THREE_MODE_PACKET_LEN {
+            return ReportEvents::default();
+        }
+        self.last_packet_ms = now_ms;
+        let Some(decoder) = self.decoder.as_mut() else {
+            // 未选择"用遥控器麦克风"：保持会话边界但不输出音频（与 Fiber0d 一致）。
+            return ReportEvents::default();
+        };
+        let seq = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        let mut dropped = 0u32;
+        if let Some(last) = self.last_seq {
+            let expect = last.wrapping_add(1);
+            if seq != expect {
+                // 跳号：中间丢了整包（每包 2 帧 / 16 ms）
+                dropped = seq.wrapping_sub(expect);
+            }
+        }
+        self.last_seq = Some(seq);
+        let mut pcm = Vec::with_capacity(2 * 128 * 2);
+        for off in [8usize, 8 + THREE_MODE_FRAME_LEN] {
+            match decoder.decode(&payload[off..off + THREE_MODE_FRAME_LEN]) {
+                Ok(samples) => {
+                    for s in samples {
+                        pcm.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+                Err(_) => dropped += 1, // 坏帧（CRC/布局）丢 8 ms，计一次丢帧
+            }
+        }
+        ReportEvents {
+            pcm_16k: pcm,
+            dropped_frames: dropped,
+            ..Default::default()
+        }
+    }
+
+    /// collector 主循环定期调用（约 25 ms 一次）：AUDIOEND 丢失时兜底结束。
+    pub fn tick(&mut self, now_ms: u64) -> ReportEvents {
+        if self.active && now_ms.saturating_sub(self.last_packet_ms) > THREE_MODE_IDLE_TIMEOUT_MS {
+            self.active = false;
+            self.last_seq = None;
+            return ReportEvents {
+                voice: Some(false),
+                ..Default::default()
+            };
+        }
+        ReportEvents::default()
+    }
+
+    pub fn finish_voice(&mut self) -> ReportEvents {
+        let was_active = self.active;
+        self.active = false;
+        self.last_seq = None;
+        ReportEvents {
+            voice: was_active.then_some(false),
+            ..Default::default()
+        }
+    }
+
+    pub fn disconnect(&mut self) -> ReportEvents {
+        self.finish_voice()
+    }
+}
+
+#[cfg(test)]
+mod three_mode_tests {
+    use super::*;
+
+    /// capture/ble-raw-1433.txt, burst_1 帧 31（第一帧浊音）的 68 字节。
+    const GOLDEN_FRAME: [u8; 68] = [
+        0x9C, 0x31, 0x1E, 0x1D, 0xA6, 0x65, 0x55, 0x54, 0x8E, 0x57, 0x31, 0xC6, 0x6B, 0x22, 0x05,
+        0x19, 0xB3, 0x66, 0xCD, 0x68, 0xDD, 0x91, 0x56, 0xA7, 0x71, 0x63, 0x22, 0xF5, 0xDF, 0x28,
+        0x9C, 0xE7, 0x8A, 0x5B, 0x30, 0x0A, 0x51, 0x69, 0xB9, 0x64, 0x0D, 0xBA, 0xF9, 0x1D, 0xB5,
+        0x4C, 0x86, 0x32, 0xDD, 0x2A, 0x6A, 0x12, 0x6D, 0x87, 0x57, 0x81, 0x55, 0xE6, 0x59, 0xA4,
+        0xD7, 0x18, 0x82, 0xEB, 0x59, 0x16, 0xDB, 0x2D,
+    ];
+
+    #[test]
+    fn start_packet_end_lifecycle() {
+        let mut s = ThreeModeVoiceSession::new(true);
+        assert_eq!(s.feed(b"START", 0).voice, Some(true));
+        let mut pkt = vec![0u8; THREE_MODE_PACKET_LEN];
+        pkt[0..4].copy_from_slice(&0u32.to_be_bytes());
+        pkt[8..76].copy_from_slice(&GOLDEN_FRAME);
+        pkt[76..144].copy_from_slice(&GOLDEN_FRAME);
+        let ev = s.feed(&pkt, 16);
+        assert_eq!(ev.pcm_16k.len(), 512);
+        assert_eq!(ev.dropped_frames, 0);
+        assert_eq!(i16::from_le_bytes([ev.pcm_16k[0], ev.pcm_16k[1]]), 0);
+        // 第二包 seq=1，正常解码
+        pkt[0..4].copy_from_slice(&1u32.to_be_bytes());
+        let ev = s.feed(&pkt, 32);
+        assert_eq!(ev.pcm_16k.len(), 512);
+        assert_eq!(s.feed(b"AUDIOEND", 40).voice, Some(false));
+        assert_eq!(s.feed(&pkt, 48).pcm_16k.len(), 0); // 结束后不再收
+    }
+
+    #[test]
+    fn sequence_gap_and_bad_crc_are_counted() {
+        let mut s = ThreeModeVoiceSession::new(true);
+        let _ = s.feed(b"START", 0);
+        let mut pkt = vec![0u8; THREE_MODE_PACKET_LEN];
+        pkt[8..76].copy_from_slice(&GOLDEN_FRAME);
+        pkt[76..144].copy_from_slice(&GOLDEN_FRAME);
+        pkt[0..4].copy_from_slice(&0u32.to_be_bytes());
+        let _ = s.feed(&pkt, 16);
+        pkt[0..4].copy_from_slice(&3u32.to_be_bytes()); // 缺 seq 1、2 两包
+        let ev = s.feed(&pkt, 32);
+        assert_eq!(ev.dropped_frames, 2);
+        pkt[0..4].copy_from_slice(&4u32.to_be_bytes());
+        pkt[80] ^= 0xFF; // 破坏第二帧 CRC
+        let ev = s.feed(&pkt, 48);
+        assert_eq!(ev.pcm_16k.len(), 256); // 第一帧仍输出
+        assert_eq!(ev.dropped_frames, 1);
+    }
+
+    #[test]
+    fn idle_timeout_closes_take() {
+        let mut s = ThreeModeVoiceSession::new(true);
+        let _ = s.feed(b"START", 0);
+        assert_eq!(s.tick(100).voice, None);
+        assert_eq!(s.tick(500).voice, Some(false));
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // BLE mSBC over HID reports (`2717:32B8`)

@@ -1032,7 +1032,8 @@ pub struct BleBondRecord {
 /// Bump when what a cached layout records changes. 1: `firmware` is the Software Revision String
 /// (0x2A28) like 0.3.x; caches without a version recorded the Firmware Revision String (0x2A26).
 /// 2: Battery Level (0x2A19) handles. 3: `cmd_props` (`0xFB` characteristic properties).
-pub const GATT_LAYOUT_VERSION: u8 = 3;
+/// 4: `three_mode_voice_handle` / `three_mode_voice_cccds` (3ModeRemote vendor voice).
+pub const GATT_LAYOUT_VERSION: u8 = 4;
 
 /// Everything a reconnect needs from a remote's GATT database: handles only, no keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1064,6 +1065,9 @@ pub struct GattLayout {
     /// Battery Level (0x2A19) value handle and its CCCDs.
     pub battery_handle: Option<u16>,
     pub battery_cccds: Vec<u16>,
+    /// 3ModeRemote vendor voice: value handle of `…7903` and its CCCD handles.
+    pub three_mode_voice_handle: Option<u16>,
+    pub three_mode_voice_cccds: Vec<u16>,
 }
 
 /// Public, secret-free peer DTO safe to expose to the frontend renderer (never includes LTK/EDIV/Rand).

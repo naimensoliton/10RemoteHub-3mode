@@ -874,7 +874,12 @@ impl RuntimeEngine {
         self.library.active_remote().is_some_and(|remote| {
             matches!(
                 remote.voice_protocol,
-                Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc)
+                Some(
+                    VoiceProtocolId::Fiber0d
+                        | VoiceProtocolId::AtvVoice
+                        | VoiceProtocolId::HidMsbc
+                        | VoiceProtocolId::ThreeModeSbc
+                )
             ) || remote
                 .connections
                 .iter()
@@ -912,7 +917,7 @@ impl RuntimeEngine {
         let remote = self.library.active_remote()?;
         match remote.voice_protocol {
             Some(VoiceProtocolId::Usb04160602) => Some("usb:0416:0602"),
-            Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc) => Some("ble:dongle"),
+            Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc | VoiceProtocolId::ThreeModeSbc) => Some("ble:dongle"),
             Some(VoiceProtocolId::UsbAudioMic) | None => None,
         }
     }
@@ -2192,7 +2197,12 @@ impl RuntimeEngine {
                         let hardware_key_direct = (is_0601
                             || matches!(
                                 remote.voice_protocol,
-                                Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc)
+                                Some(
+                                    VoiceProtocolId::Fiber0d
+                                        | VoiceProtocolId::AtvVoice
+                                        | VoiceProtocolId::HidMsbc
+                                        | VoiceProtocolId::ThreeModeSbc
+                                )
                             ))
                             && self.voice_hardware_channel_ready(&remote, platform);
                         if !self.voice.is_active() {

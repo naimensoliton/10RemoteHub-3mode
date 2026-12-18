@@ -2156,8 +2156,15 @@ fn ble_voice_protocol_selection_is_ordered_and_structural() {
     fp.atv_voice_service = false;
     fp.notifying_non_input_reports = [5u8, 6, 7].into_iter().collect();
     assert_eq!(select_ble_voice_protocol(&fp), None);
+    // 3ModeRemote vendor voice service (c1764e61… / …7903 + CCCD) with no HID voice layout.
+    fp.three_mode_voice_service = true;
+    assert_eq!(select_ble_voice_protocol(&fp), Some(VoiceProtocolId::ThreeModeSbc));
+    fp.three_mode_voice_service = false;
+    assert_eq!(select_ble_voice_protocol(&fp), None);
     assert_eq!(VoiceProtocolId::parse("hid_msbc"), Some(VoiceProtocolId::HidMsbc));
     assert_eq!(VoiceProtocolId::HidMsbc.as_str(), "hid_msbc");
+    assert_eq!(VoiceProtocolId::parse("three_mode_sbc"), Some(VoiceProtocolId::ThreeModeSbc));
+    assert_eq!(VoiceProtocolId::ThreeModeSbc.as_str(), "three_mode_sbc");
 }
 
 #[test]

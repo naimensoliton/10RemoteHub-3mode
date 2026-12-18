@@ -4,6 +4,7 @@ members = [
     "crates/codec-g7221",
     "crates/codec-adpcm",
     "crates/codec-msbc",
+    "crates/codec-sbc",
     "crates/core",
     "crates/runtime",
     "crates/cli",

@@ -1,0 +1,9 @@
+[package]
+name = "remotehub-codec-sbc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "LGPL-2.1-or-later"
+description = "Pure-Rust SBC decoder (16 kHz mono, 16 blocks, 8 subbands, bitpool 30) for the 3ModeRemote BLE voice channel (FFmpeg libavcodec/sbcdec.c derivative)"
+
+[dependencies]

@@ -224,7 +224,12 @@ enum VoiceTarget {
 fn active_voice_target(eng: &RuntimeEngine) -> VoiceTarget {
     match eng.library.active_remote().and_then(|r| r.voice_protocol) {
         Some(VoiceProtocolId::Usb04160602) => VoiceTarget::Usb0416,
-        Some(VoiceProtocolId::Fiber0d | VoiceProtocolId::AtvVoice | VoiceProtocolId::HidMsbc) => VoiceTarget::Ble,
+        Some(
+            VoiceProtocolId::Fiber0d
+            | VoiceProtocolId::AtvVoice
+            | VoiceProtocolId::HidMsbc
+            | VoiceProtocolId::ThreeModeSbc,
+        ) => VoiceTarget::Ble,
         Some(VoiceProtocolId::UsbAudioMic) | None => VoiceTarget::None,
     }
 }

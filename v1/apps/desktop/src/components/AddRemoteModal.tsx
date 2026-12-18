@@ -635,7 +635,8 @@ export function AddRemoteModal({
     isReceiver0416 ||
     activeVoiceProto === "fiber0d" ||
     activeVoiceProto === "atv_voice" ||
-    activeVoiceProto === "hid_msbc";
+    activeVoiceProto === "hid_msbc" ||
+    activeVoiceProto === "three_mode_sbc";
 
   const placeRect = (rect: [number, number, number, number]) => {
     if (cropMode) return;

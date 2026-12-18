@@ -39,7 +39,8 @@ use remotehub_core::protocols::{
     AtvVoiceSession, FIBER0D_VOICE_COMMAND_REPORT, FIBER0D_VOICE_FRAME_REPORT,
     FIBER0D_VOICE_KEY_REPORT, FIBER0D_VOICE_TAIL_MS, Fiber0dSession, GenericBleSession,
     BleVoiceFingerprint, HID_MSBC_AUDIO_REPORTS, HID_MSBC_CONN_INTERVAL, HID_MSBC_CONTROL_REPORT,
-    HidMsbcSession, ReportEvents, VoiceProtocolId, fallback_ble_pair, parse_pnp_id,
+    HidMsbcSession, ReportEvents, THREE_MODE_SERVICE_UUID, THREE_MODE_VOICE_UUID,
+    ThreeModeVoiceSession, VoiceProtocolId, fallback_ble_pair, parse_pnp_id,
     select_ble_voice_protocol,
 };
 use remotehub_core::source::{ChannelHealth, HealthCode, SourceEvent, SourceStatus, TransportKind};
@@ -2106,6 +2107,11 @@ enum ActiveBleSession {
     },
     Generic(GenericBleSession),
     HidMsbc(Box<HidMsbcSession>),
+    Sbc3Mode {
+        hid: GenericBleSession,
+        voice: ThreeModeVoiceSession,
+        voice_handle: u16,
+    },
 }
 
 impl ActiveBleSession {
@@ -2115,6 +2121,7 @@ impl ActiveBleSession {
             Self::Atv { .. } => "atv-voice",
             Self::Generic(_) => "generic-hid",
             Self::HidMsbc(_) => "hid-msbc",
+            Self::Sbc3Mode { .. } => "three-mode-voice",
         }
     }
 
@@ -2123,6 +2130,7 @@ impl ActiveBleSession {
             Self::Fiber0d { .. } => Some(VoiceProtocolId::Fiber0d),
             Self::Atv { .. } => Some(VoiceProtocolId::AtvVoice),
             Self::HidMsbc(_) => Some(VoiceProtocolId::HidMsbc),
+            Self::Sbc3Mode { .. } => Some(VoiceProtocolId::ThreeModeSbc),
             Self::Generic(_) => None,
         }
     }
@@ -2140,6 +2148,7 @@ impl ActiveBleSession {
                 (hid.has_report_ids(), hid.key_report_ids())
             }
             ActiveBleSession::HidMsbc(session) => (session.has_report_ids(), session.key_report_ids()),
+            ActiveBleSession::Sbc3Mode { hid, .. } => (hid.has_report_ids(), hid.key_report_ids()),
         };
         if has_rids {
             !key_rids.is_empty()
@@ -2186,6 +2195,8 @@ struct DiscoveredGatt {
     atv_handles: Option<(u16, u16, u16)>,
     voice_protocol: Option<VoiceProtocolId>,
     hid_msbc_voice_ready: bool,
+    three_mode_voice_handle: Option<u16>,
+    three_mode_voice_ready: bool,
     /// Battery level read at connect (0–100), when the remote has a readable Battery Service.
     battery: Option<u8>,
     layout: GattLayout,
@@ -2218,6 +2229,7 @@ fn scan_gatt_layout(
     let mut dis_range: Option<(u16, u16)> = None;
     let mut battery_range: Option<(u16, u16)> = None;
     let mut atv_range: Option<(u16, u16)> = None;
+    let mut three_mode_range: Option<(u16, u16)> = None;
     // Non-standard services, subscribed for the diagnostic log only (never decoded).
     let mut vendor_ranges: Vec<(u16, u16, Vec<u8>)> = Vec::new();
     let mut new_bond = bond_slot.take();
@@ -2282,6 +2294,8 @@ fn scan_gatt_layout(
                 }
             } else if uuid.len() == 16 && uuid == ATV_SVC_LE {
                 atv_range = Some((sh, eh));
+            } else if uuid.len() == 16 && uuid == THREE_MODE_SERVICE_UUID {
+                three_mode_range = Some((sh, eh));
             } else {
                 vendor_ranges.push((sh, eh, uuid.to_vec()));
             }
@@ -2631,12 +2645,40 @@ fn scan_gatt_layout(
         check_cancelled()?;
     }
 
+    let mut three_mode_voice_handle = None;
+    let mut three_mode_voice_cccds = Vec::new();
+    if let Some((ts, te)) = three_mode_range {
+        check_cancelled()?;
+        if let Ok(chars) = discover_chars(ts, te, smp, &mut new_bond) {
+            for (idx, &(_decl, _props, val_h, ref cuuid)) in chars.iter().enumerate() {
+                if cuuid.as_slice() != THREE_MODE_VOICE_UUID {
+                    continue;
+                }
+                three_mode_voice_handle = Some(val_h);
+                let next_end = chars.get(idx + 1).map(|c| c.0.saturating_sub(1)).unwrap_or(te);
+                if val_h < next_end {
+                    for (dh, du) in discover_descriptors_16(val_h + 1, next_end, smp, &mut new_bond)
+                        .unwrap_or_default()
+                    {
+                        if du == 0x2902 {
+                            three_mode_voice_cccds.push(dh);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        check_cancelled()?;
+    }
+
     // Vendor services only matter for remotes no built-in protocol recognizes.
     let protocol = select_ble_voice_protocol(&BleVoiceFingerprint {
         firmware: firmware.clone(),
         report_map: report_map.clone(),
         atv_voice_service: atv_handles.is_some(),
         notifying_non_input_reports: notifying_non_input.iter().map(|r| r.1).collect(),
+        three_mode_voice_service: three_mode_voice_handle.is_some()
+            && !three_mode_voice_cccds.is_empty(),
     });
     if protocol.is_none() || sniff_all {
         for (vs, ve, vuuid) in &vendor_ranges {
@@ -2693,6 +2735,8 @@ fn scan_gatt_layout(
         atv_ctl_cccds,
         battery_handle,
         battery_cccds,
+        three_mode_voice_handle,
+        three_mode_voice_cccds,
     })
 }
 
@@ -2733,6 +2777,8 @@ fn subscribe_gatt_layout(
         atv_ctl_cccds,
         battery_handle,
         battery_cccds,
+        three_mode_voice_handle,
+        three_mode_voice_cccds,
         ..
     } = layout.clone();
     let mut report_handles: HashMap<u16, u8> = input_reports.into_iter().collect();
@@ -2800,11 +2846,25 @@ fn subscribe_gatt_layout(
         }
         check_cancelled()?;
     }
+    let mut three_mode_voice_ready = false;
+    if three_mode_voice_handle.is_some() {
+        for &cccd in &three_mode_voice_cccds {
+            check_cancelled()?;
+            if link
+                .write_handle(conn_handle, cccd, &[0x01, 0x00], smp, &mut new_bond, cancel, outer_deadline)
+                .is_ok()
+            {
+                three_mode_voice_ready = true;
+            }
+            check_cancelled()?;
+        }
+    }
     let voice_protocol = select_ble_voice_protocol(&BleVoiceFingerprint {
         firmware: firmware.clone(),
         report_map: report_map.clone(),
         atv_voice_service: atv_handles.is_some(),
         notifying_non_input_reports: notifying_non_input.iter().map(|r| r.1).collect(),
+        three_mode_voice_service: three_mode_voice_ready,
     });
     let mut hid_msbc_voice_ready = false;
     if voice_protocol == Some(VoiceProtocolId::HidMsbc) || sniff_all {
@@ -2854,7 +2914,7 @@ fn subscribe_gatt_layout(
         && subscribed_report_ids.contains(&FIBER0D_VOICE_KEY_REPORT)
         && subscribed_report_ids.contains(&FIBER0D_VOICE_FRAME_REPORT);
     diag.line(&format!(
-        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} battery={battery:?}",
+        "gatt done: hid reports={} subscribed={hid_cccd_subscribed} firmware={firmware:?} pnp={} protocol={voice_protocol:?} atv_voice={atv_voice_ready} fiber0d_voice={fiber0d_voice_ready} hid_msbc_voice={hid_msbc_voice_ready} three_mode={three_mode_voice_ready} battery={battery:?}",
         report_handles.len(),
         hex_prefix(&pnp_raw, pnp_raw.len()),
     ));
@@ -2873,6 +2933,8 @@ fn subscribe_gatt_layout(
         atv_handles,
         voice_protocol,
         hid_msbc_voice_ready,
+        three_mode_voice_handle,
+        three_mode_voice_ready,
         battery,
         layout,
         from_cache: false,
@@ -3051,6 +3113,18 @@ fn build_ble_session(
                 return Some((ActiveBleSession::HidMsbc(Box::new(s)), gatt.hid_msbc_voice_ready));
             }
         }
+        Some(VoiceProtocolId::ThreeModeSbc) => {
+            if let (Some(vh), Ok(hid)) =
+                (gatt.three_mode_voice_handle, GenericBleSession::new(&gatt.report_map))
+            {
+                let mut voice = ThreeModeVoiceSession::new(use_remote_mic);
+                voice.set_toggle_mode(toggle_mode);
+                return Some((
+                    ActiveBleSession::Sbc3Mode { hid, voice, voice_handle: vh },
+                    gatt.three_mode_voice_ready,
+                ));
+            }
+        }
         Some(VoiceProtocolId::Usb04160602 | VoiceProtocolId::UsbAudioMic) | None => {}
     }
     GenericBleSession::new(&gatt.report_map)
@@ -3088,6 +3162,14 @@ fn teardown_active_conn(
         }
         ActiveBleSession::Generic(hid) => hid.disconnect(),
         ActiveBleSession::HidMsbc(session) => session.disconnect(),
+        ActiveBleSession::Sbc3Mode { hid, voice, .. } => {
+            let mut e = hid.disconnect();
+            let ve = voice.disconnect();
+            if ve.voice.is_some() {
+                e.voice = ve.voice;
+            }
+            e
+        }
     };
     // Do NOT emit synthetic `SourceEvent::Key { down: false }` on disconnect — feeding a normal
     // release into the gesture engine would fire mapped single-click actions (e.g. play/pause)!
@@ -3520,6 +3602,9 @@ fn run_ble_supervisor(
                             }
                             // The remote starts/stops the mSBC stream itself: always Hold.
                             ActiveBleSession::Generic(_) | ActiveBleSession::HidMsbc(_) => {}
+                            ActiveBleSession::Sbc3Mode { voice, .. } => {
+                                voice.set_toggle_mode(toggle);
+                            }
                         }
                     }
                 }
@@ -3559,6 +3644,10 @@ fn run_ble_supervisor(
                             }
                             ActiveBleSession::HidMsbc(session) => {
                                 let ev = session.set_use_remote_mic(enabled);
+                                emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
+                            }
+                            ActiveBleSession::Sbc3Mode { voice, .. } => {
+                                let ev = voice.set_use_remote_mic(enabled);
                                 emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                             }
                             ActiveBleSession::Generic(_) => {}
@@ -3667,6 +3756,12 @@ fn run_ble_supervisor(
                                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                                 }
                             }
+                            ActiveBleSession::Sbc3Mode { voice, .. } => {
+                                if !active {
+                                    let ev = voice.finish_voice();
+                                    emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
+                                }
+                            }
                             ActiveBleSession::Generic(_) => {}
                         }
                     }
@@ -3690,6 +3785,12 @@ fn run_ble_supervisor(
             }
             if let ActiveBleSession::HidMsbc(session) = &mut conn.session {
                 let ev = session.tick(session_ms());
+                if !ev.is_empty() {
+                    emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
+                }
+            }
+            if let ActiveBleSession::Sbc3Mode { voice, .. } = &mut conn.session {
+                let ev = voice.tick(session_ms());
                 if !ev.is_empty() {
                     emit_ble_events(&peer_sid, conn.vid, conn.pid, ev, None, &on_event);
                 }
@@ -3915,6 +4016,24 @@ fn run_ble_supervisor(
                                                     .then_some((rid, payload));
                                                 emit_ble_events(
                                                     &peer_sid, conn.vid, conn.pid, ev, raw, &on_event,
+                                                );
+                                            }
+                                        }
+                                        ActiveBleSession::Sbc3Mode { hid, voice, voice_handle } => {
+                                            if val_h == *voice_handle {
+                                                let ev = voice.feed(payload, session_ms());
+                                                emit_ble_events(
+                                                    &peer_sid, conn.vid, conn.pid, ev, None, &on_event,
+                                                );
+                                            } else if let Some(&rid) = conn.report_handles.get(&val_h) {
+                                                let ev = hid.feed(rid, payload);
+                                                emit_ble_events(
+                                                    &peer_sid,
+                                                    conn.vid,
+                                                    conn.pid,
+                                                    ev,
+                                                    Some((rid, payload)),
+                                                    &on_event,
                                                 );
                                             }
                                         }

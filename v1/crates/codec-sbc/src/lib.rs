@@ -224,7 +224,10 @@ impl SbcDecoder {
             return Err(SbcError::UnsupportedLayout);
         }
         // CRC8 over header[1..3] + scale factors (bytes 4..8), 48 bits.
-        if crc8_ebu(&frame[1..8], 48) != frame[3] {
+        // Protected bits: header bytes 1..3 (skipping the CRC byte itself) followed by
+        // the four scale-factor bytes 4..8.
+        let crc_src = [frame[1], frame[2], frame[4], frame[5], frame[6], frame[7]];
+        if crc8_ebu(&crc_src, 48) != frame[3] {
             return Err(SbcError::BadCrc);
         }
         let mut sf = [0i32; 8];
@@ -316,7 +319,9 @@ mod tests {
     #[test]
     fn crc8_ebu_reference() {
         assert_eq!(crc8_ebu(&[0x31, 0x1E, 0, 0, 0, 0], 48), 0x47);
-        assert_eq!(crc8_ebu(&GOLDEN_FRAME[1..8], 48), GOLDEN_FRAME[3]);
+        let crc_src = [GOLDEN_FRAME[1], GOLDEN_FRAME[2], GOLDEN_FRAME[4], GOLDEN_FRAME[5],
+                       GOLDEN_FRAME[6], GOLDEN_FRAME[7]];
+        assert_eq!(crc8_ebu(&crc_src, 48), GOLDEN_FRAME[3]);
     }
 
     #[test]
